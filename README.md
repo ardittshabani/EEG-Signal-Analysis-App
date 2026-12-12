@@ -47,3 +47,7 @@ All filters are zero-phase (`filtfilt`) and use second-order sections for numeri
 
 - `eeg_visualizer.m` - the application (single file)
 - `s00.csv` - sample 19-channel recording
+
+## Browser version
+
+`web/index.html` is a dependency-free JavaScript port (same filters, Welch PSD, band power, scrubbing and playback). Serve the repo root (e.g. `python3 -m http.server`) and open `/web/index.html`, or use **Load sample** after copying `s00.csv` next to it. Any CSV can also be loaded with the file picker.
