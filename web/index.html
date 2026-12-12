@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>EEG Signal Visualizer</title>
+<meta name="claude:search" content="Interactive EEG signal viewer that runs in the browser. Load a multichannel CSV or the bundled sample, filter with a band-pass and notch, scrub through time, play back in real time, and see the Welch power spectrum, delta to gamma band traces and relative band power. Light dashboard layout with a control sidebar and line charts.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1d2430; --mute:#667085; --line:#e3e6eb; --acc:#2563eb; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--ink); }
+  .app { display:grid; grid-template-columns: 280px minmax(0,1fr); gap:12px; padding:12px; min-height:100vh; }
+  @media (max-width: 800px){ .app { grid-template-columns: 1fr; } }
+  .side, .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; }
+  .side { display:flex; flex-direction:column; gap:10px; align-self:start; }
+  h1 { font-size:16px; margin:0 0 2px; }
+  label { display:flex; justify-content:space-between; align-items:center; gap:8px; color:var(--mute); }
+  input[type=number], select { width:104px; padding:4px 6px; border:1px solid var(--line); border-radius:6px; font:inherit; color:var(--ink); background:#fff; }
+  input[type=range] { width:100%; }
+  button { padding:7px 10px; border:1px solid var(--line); background:#fff; border-radius:6px; font:inherit; cursor:pointer; color:var(--ink); }
+  button.primary { background:var(--acc); border-color:var(--acc); color:#fff; }
+  button:disabled, input:disabled, select:disabled { opacity:.5; cursor:not-allowed; }
+  .row { display:flex; gap:8px; } .row > * { flex:1; }
+  .status { color:var(--mute); font-size:12px; white-space:pre-line; }
+  .main { display:flex; flex-direction:column; gap:12px; min-width:0; }
+  .tabs { display:flex; gap:6px; }
+  .tabs button.on { background:var(--ink); color:#fff; border-color:var(--ink); }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  @media (max-width: 1000px){ .grid2 { grid-template-columns:1fr; } }
+  .card h2 { font-size:13px; margin:0 0 6px; color:var(--mute); font-weight:600; }
+  canvas { width:100%; height:170px; display:block; }
+  canvas.tall { height:200px; }
+  canvas.band { height:110px; }
+  .hide { display:none !important; }
+  .msg { color:#b42318; font-size:12px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div><h1>EEG Signal Visualizer</h1><div class="status">Browser port of eeg_visualizer.m</div></div>
+    <button class="primary" id="btnSample">Load sample (s00.csv)</button>
+    <input type="file" id="file" accept=".csv,.txt,text/csv,text/plain">
+    <label><span><input type="checkbox" id="timeCol"> First column is time (s)</span></label>
+    <label>Sampling rate (Hz) <input type="number" id="fs" value="256" min="1" step="1"></label>
+    <label>Channel <select id="ch"></select></label>
+    <label>Band-pass low (Hz) <input type="number" id="lo" value="1" min="0" step="0.5"></label>
+    <label>Band-pass high (Hz) <input type="number" id="hi" value="45" min="1" step="1"></label>
+    <label>Notch <select id="notch"><option value="0">Off</option><option value="50">50 Hz</option><option value="60">60 Hz</option></select></label>
+    <label><span><input type="checkbox" id="dc" checked> Remove DC offset</span></label>
+    <label>Window (s) <input type="number" id="win" value="5" min="0.5" step="0.5"></label>
+    <label>Position <span id="posVal">0.0 / 0.0 s</span></label>
+    <input type="range" id="pos" min="0" max="1" step="0.01" value="0">
+    <div class="row"><button id="play">Start playback</button>
+      <select id="speed"><option>0.25</option><option>0.5</option><option selected>1</option><option>2</option><option>4</option></select></div>
+    <div class="msg" id="msg"></div>
+    <div class="status" id="status">No data loaded.</div>
+  </aside>
+  <main class="main">
+    <div class="tabs"><button class="on" data-tab="sig">Signals &amp; Spectrum</button><button data-tab="bands">EEG Bands</button></div>
+    <div id="tab-sig" class="main">
+      <div class="card"><h2 id="tRaw">Raw signal</h2><canvas id="cRaw"></canvas></div>
+      <div class="card"><h2>Filtered signal</h2><canvas id="cFilt"></canvas></div>
+      <div class="grid2">
+        <div class="card"><h2>Power spectral density, Welch (dB vs Hz)</h2><canvas id="cPsd" class="tall"></canvas></div>
+        <div class="card"><h2>Relative band power (% of 0.5-50 Hz)</h2><canvas id="cPow" class="tall"></canvas></div>
+      </div>
+    </div>
+    <div id="tab-bands" class="main hide"></div>
+  </main>
+</div>
+
+<script>
+const BANDS = [
+  {name:'Delta', r:[0.5,4],  c:'#6b7280'},
+  {name:'Theta', r:[4,8],    c:'#2b73b3'},
+  {name:'Alpha', r:[8,13],   c:'#339955'},
+  {name:'Beta',  r:[13,30],  c:'#d98019'},
+  {name:'Gamma', r:[30,50],  c:'#b3334d'}
+];
+const $ = id => document.getElementById(id);
+let data = null;            // array of Float32Array (one per channel)
+let fs = 256;
+let cache = {ch:-1};
+let timer = null;
+
+/* ---------- DSP ---------- */
+// RBJ biquads; Butterworth order 4 = two sections with these Q values
+const BW4_Q = [0.5411961, 1.3065630];
+function biquad(type, f0, fs, Q) {
+  const w = 2*Math.PI*f0/fs, cw = Math.cos(w), al = Math.sin(w)/(2*Q);
+  let b0,b1,b2;
+  if (type==='lp') { b0=(1-cw)/2; b1=1-cw; b2=(1-cw)/2; }
+  else if (type==='hp') { b0=(1+cw)/2; b1=-(1+cw); b2=(1+cw)/2; }
+  else { b0=1; b1=-2*cw; b2=1; } // notch
+  const a0=1+al;
+  return {b0:b0/a0,b1:b1/a0,b2:b2/a0,a1:-2*cw/a0,a2:(1-al)/a0};
+}
+function runSections(x, secs) {
+  let y = Float64Array.from(x);
+  for (const s of secs) {
+    let z1=0,z2=0;
+    for (let i=0;i<y.length;i++){
+      const v=y[i], o=s.b0*v+z1;
+      z1=s.b1*v-s.a1*o+z2; z2=s.b2*v-s.a2*o; y[i]=o;
+    }
+  }
+  return y;
+}
+function filtfilt(x, secs) {
+  const n=x.length, pad=Math.min(n-1, Math.round(fs*3));
+  const e=new Float64Array(n+2*pad);
+  for (let i=0;i<pad;i++){ e[i]=2*x[0]-x[pad-i]; e[n+pad+i]=2*x[n-1]-x[n-2-i]; }
+  for (let i=0;i<n;i++) e[pad+i]=x[i];
+  let y=runSections(e, secs); y.reverse();
+  y=runSections(y, secs); y.reverse();
+  return y.subarray(pad, pad+n);
+}
+function bandSections(lo, hi) {
+  const nyq=fs/2, secs=[];
+  hi=Math.min(hi, nyq*0.99);
+  if (lo>0 && lo<hi) { for (const q of BW4_Q) secs.push(biquad('hp',lo,fs,q)); }
+  if (hi>0 && hi<nyq) { for (const q of BW4_Q) secs.push(biquad('lp',hi,fs,q)); }
+  return secs;
+}
+function fftInPlace(re, im) {
+  const n=re.length;
+  for (let i=1,j=0;i<n;i++){ let bit=n>>1; for(;j&bit;bit>>=1) j^=bit; j^=bit;
+    if(i<j){ [re[i],re[j]]=[re[j],re[i]]; [im[i],im[j]]=[im[j],im[i]]; } }
+  for (let len=2;len<=n;len<<=1){
+    const ang=-2*Math.PI/len, wr=Math.cos(ang), wi=Math.sin(ang);
+    for (let i=0;i<n;i+=len){
+      let cr=1,ci=0;
+      for (let k=0;k<len/2;k++){
+        const a=i+k,b=a+len/2;
+        const tr=re[b]*cr-im[b]*ci, ti=re[b]*ci+im[b]*cr;
+        re[b]=re[a]-tr; im[b]=im[a]-ti; re[a]+=tr; im[a]+=ti;
+        const nr=cr*wr-ci*wi; ci=cr*wi+ci*wr; cr=nr;
+      }
+    }
+  }
+}
+function welch(x, fs) {
+  const wlen=Math.min(x.length, Math.round(2*fs));
+  if (wlen<16) return null;
+  let nfft=1; while(nfft<Math.max(256,wlen)) nfft<<=1;
+  const w=new Float64Array(wlen); let sw2=0;
+  for (let i=0;i<wlen;i++){ w[i]=0.54-0.46*Math.cos(2*Math.PI*i/(wlen-1)); sw2+=w[i]*w[i]; }
+  const step=Math.max(1,wlen>>1), half=nfft/2+1, p=new Float64Array(half);
+  let cnt=0;
+  for (let s=0; s+wlen<=x.length; s+=step){
+    const re=new Float64Array(nfft), im=new Float64Array(nfft);
+    let m=0; for(let i=0;i<wlen;i++) m+=x[s+i]; m/=wlen;
+    for(let i=0;i<wlen;i++) re[i]=(x[s+i]-m)*w[i];
+    fftInPlace(re,im);
+    for(let k=0;k<half;k++) p[k]+=re[k]*re[k]+im[k]*im[k];
+    cnt++;
+  }
+  const f=new Float64Array(half);
+  for(let k=0;k<half;k++){
+    f[k]=k*fs/nfft;
+    p[k]=p[k]/cnt/(fs*sw2)*((k===0||k===half-1)?1:2);
+  }
+  return {f,p};
+}
+function bandArea(f,p,a,b){ let s=0; for(let i=1;i<f.length;i++){ if(f[i-1]>=a&&f[i]<=b) s+=(f[i]-f[i-1])*(p[i]+p[i-1])/2; } return s; }
+
+/* ---------- charts ---------- */
+function setup(c){
+  const dpr=window.devicePixelRatio||1, r=c.getBoundingClientRect();
+  if (c.width!==Math.round(r.width*dpr)) { c.width=Math.round(r.width*dpr); c.height=Math.round(r.height*dpr); }
+  const g=c.getContext('2d'); g.setTransform(dpr,0,0,dpr,0,0); g.clearRect(0,0,r.width,r.height);
+  return {g,w:r.width,h:r.height};
+}
+function niceTicks(a,b,n){
+  const span=b-a||1, raw=span/n, mag=Math.pow(10,Math.floor(Math.log10(raw)));
+  const step=[1,2,5,10].map(m=>m*mag).find(s=>s>=raw)||raw, out=[];
+  for(let v=Math.ceil(a/step)*step; v<=b+1e-9; v+=step) out.push(+v.toFixed(10));
+  return out;
+}
+function lineChart(c, xs, ys, color, o={}) {
+  const {g,w,h}=setup(c), L=46,R=8,T=6,B=22;
+  let x0=xs[0], x1=xs[xs.length-1], y0=Infinity, y1=-Infinity;
+  if (o.xlim) [x0,x1]=o.xlim;
+  for (let i=0;i<ys.length;i++){ if(xs[i]<x0||xs[i]>x1) continue; const v=ys[i]; if(v<y0)y0=v; if(v>y1)y1=v; }
+  if (!isFinite(y0)) return;
+  if (y0===y1){y0-=1;y1+=1;}
+  const pd=(y1-y0)*0.08; y0-=pd; y1+=pd;
+  const X=v=>L+(v-x0)/(x1-x0)*(w-L-R), Y=v=>T+(1-(v-y0)/(y1-y0))*(h-T-B);
+  g.font='11px system-ui'; g.fillStyle='#667085'; g.strokeStyle='#eceef2'; g.lineWidth=1;
+  for (const v of niceTicks(y0,y1,4)){ const y=Y(v); g.beginPath(); g.moveTo(L,y); g.lineTo(w-R,y); g.stroke(); g.textAlign='right'; g.fillText(+v.toPrecision(3), L-5, y+3); }
+  for (const v of niceTicks(x0,x1,6)){ const x=X(v); g.beginPath(); g.moveTo(x,T); g.lineTo(x,h-B); g.stroke(); g.textAlign='center'; g.fillText(v, x, h-7); }
+  g.strokeStyle=color; g.lineWidth=1.2; g.beginPath(); let started=false;
+  for (let i=0;i<xs.length;i++){ if(xs[i]<x0||xs[i]>x1) continue; const x=X(xs[i]), y=Y(ys[i]); started?g.lineTo(x,y):(g.moveTo(x,y),started=true); }
+  g.stroke();
+  if (o.xlabel){ g.textAlign='right'; g.fillText(o.xlabel, w-R, h-7); }
+}
+function barChart(c, vals) {
+  const {g,w,h}=setup(c), L=40,R=8,T=8,B=24, mx=Math.max(10,...vals)*1.15;
+  g.font='11px system-ui'; g.fillStyle='#667085'; g.strokeStyle='#eceef2';
+  for (const v of niceTicks(0,mx,4)){ const y=T+(1-v/mx)*(h-T-B); g.beginPath(); g.moveTo(L,y); g.lineTo(w-R,y); g.stroke(); g.textAlign='right'; g.fillText(v+'%',L-5,y+3); }
+  const bw=(w-L-R)/5;
+  vals.forEach((v,i)=>{ const bh=v/mx*(h-T-B), x=L+i*bw+bw*0.18;
+    g.fillStyle=BANDS[i].c; g.fillRect(x,h-B-bh,bw*0.64,bh);
+    g.fillStyle='#1d2430'; g.textAlign='center'; g.fillText(v.toFixed(1)+'%',x+bw*0.32,h-B-bh-4);
+    g.fillStyle='#667085'; g.fillText(BANDS[i].name,x+bw*0.32,h-8); });
+}
+
+/* ---------- band canvases ---------- */
+const bandCanv=[];
+BANDS.forEach(b=>{
+  const d=document.createElement('div'); d.className='card';
+  d.innerHTML=`<h2>${b.name} (${b.r[0]}-${b.r[1]} Hz)</h2><canvas class="band"></canvas>`;
+  $('tab-bands').appendChild(d); bandCanv.push(d.querySelector('canvas'));
+});
+
+/* ---------- data / state ---------- */
+function parseCSV(text, hasTime) {
+  const rows=[]; let width=0;
+  for (const line of text.split(/\r?\n/)) {
+    if(!line.trim()) continue;
+    const p=line.split(/[,;\t]/).map(parseFloat);
+    if (p.some(Number.isNaN)) continue;       // header / bad rows
+    if (!width) width=p.length;
+    if (p.length===width) rows.push(p);
+  }
+  if (!rows.length) throw new Error('No numeric data found.');
+  let cols=width, nrows=rows.length, transpose=nrows<cols;
+  let m = transpose ? rows : null;            // channels x samples if wide
+  let chans=[];
+  if (transpose) chans=rows.map(r=>Float32Array.from(r));
+  else for(let c=0;c<cols;c++){ const a=new Float32Array(nrows); for(let i=0;i<nrows;i++) a[i]=rows[i][c]; chans.push(a); }
+  if (hasTime && chans.length>1) {
+    const t=chans.shift(); const dt=(t[t.length-1]-t[0])/(t.length-1);
+    if (!(dt>0)) throw new Error('Time column is not increasing.');
+    $('fs').value=Math.round(1/dt*100)/100;
+  }
+  return chans;
+}
+function loadText(text, name) {
+  try {
+    data=parseCSV(text, $('timeCol').checked);
+    $('ch').innerHTML=data.map((_,i)=>`<option value="${i}">Ch ${i+1}</option>`).join('');
+    stop(); cache.ch=-1; $('msg').textContent='';
+    document.title='EEG Signal Visualizer - '+name;
+    enable(true); onParams();
+  } catch(e){ $('msg').textContent='Load error: '+e.message; }
+}
+function enable(on){ document.querySelectorAll('.side input:not(#file):not(#timeCol), .side select, #play').forEach(e=>e.disabled=!on); }
+
+function ensureCache(){
+  const ch=+$('ch').value; if (cache.ch===ch) return;
+  const src=data[ch]; let x=Float64Array.from(src);
+  if ($('dc').checked){ let m=0; for(const v of x) m+=v; m/=x.length; for(let i=0;i<x.length;i++) x[i]-=m; }
+  const lo=+$('lo').value, hi=+$('hi').value, nt=+$('notch').value, nyq=fs/2;
+  let secs=[]; $('msg').textContent='';
+  if (lo>=hi && lo>0) $('msg').textContent='Low cutoff must be below high cutoff; band-pass skipped.';
+  else secs=bandSections(lo,hi);
+  if (nt>0){ if (nt+2<nyq) { const q=nt/2; secs.push(biquad('notch',nt,fs,q)); } else $('msg').textContent='Notch too close to Nyquist; skipped.'; }
+  cache={ch, raw:x, filt: secs.length?filtfilt(x,secs):x, bands:BANDS.map(b=>{
+    if (b.r[0]>=nyq) return null;
+    return filtfilt(x, bandSections(b.r[0], b.r[1]));
+  })};
+}
+function onParams(){ if(!data) return; fs=+$('fs').value||256; cache.ch=-1; onWindow(); }
+function onWindow(){
+  if(!data) return;
+  const total=data[0].length/fs, win=Math.min(+$('win').value||5,total), maxStart=Math.max(total-win,0.01);
+  const p=$('pos'); p.max=maxStart; p.step=Math.max(0.01,win/200); if(+p.value>maxStart) p.value=maxStart;
+  render();
+}
+function render(){
+  if(!data) return; ensureCache();
+  const n=data[0].length, i0=Math.max(0,Math.round(+$('pos').value*fs)),
+        i1=Math.min(n,i0+Math.round((+$('win').value||5)*fs));
+  if (i1-i0<2) return;
+  const len=i1-i0, t=new Float64Array(len);
+  for(let i=0;i<len;i++) t[i]=(i0+i)/fs;
+  const xlim=[t[0],t[len-1]];
+  $('tRaw').textContent='Raw signal - Ch '+(+$('ch').value+1);
+  lineChart($('cRaw'),t,cache.raw.subarray(i0,i1),'#2b73b3',{xlim});
+  lineChart($('cFilt'),t,cache.filt.subarray(i0,i1),'#cc3f33',{xlim,xlabel:'Time (s)'});
+  const w=welch(cache.filt.subarray(i0,i1),fs);
+  if (w){
+    const db=Array.from(w.p,v=>10*Math.log10(v+1e-12));
+    lineChart($('cPsd'),w.f,db,'#339955',{xlim:[0,Math.min(60,fs/2)]});
+    const tot=bandArea(w.f,w.p,0.5,Math.min(50,fs/2));
+    barChart($('cPow'),BANDS.map(b=>{ const hi=Math.min(b.r[1],fs/2); return b.r[0]<hi?100*bandArea(w.f,w.p,b.r[0],hi)/Math.max(tot,1e-30):0; }));
+  }
+  if (!$('tab-bands').classList.contains('hide'))
+    BANDS.forEach((b,k)=>{ if(cache.bands[k]) lineChart(bandCanv[k],t,cache.bands[k].subarray(i0,i1),b.c,{xlim}); });
+  $('posVal').textContent=`${(+$('pos').value).toFixed(1)} / ${(n/fs).toFixed(1)} s`;
+  $('status').textContent=`${data.length} channels, ${n} samples (${(n/fs).toFixed(1)} s) @ ${fs} Hz\nWindow: ${xlim[0].toFixed(2)} - ${xlim[1].toFixed(2)} s`;
+}
+
+/* ---------- playback ---------- */
+function stop(){ if(timer){ clearInterval(timer); timer=null; } $('play').textContent='Start playback'; }
+function togglePlay(){
+  if (timer) return stop();
+  if (!data) return;
+  const p=$('pos'); if (+p.value>=+p.max-0.01) p.value=0;
+  $('play').textContent='Stop playback';
+  timer=setInterval(()=>{
+    const next=+p.value+0.1*(+$('speed').value);
+    if (next>=+p.max){ p.value=p.max; render(); stop(); return; }
+    p.value=next; render();
+  },100);
+}
+
+/* ---------- wiring ---------- */
+$('btnSample').onclick=async()=>{
+  try{ const r=await fetch('s00.csv'); if(!r.ok) throw new Error('HTTP '+r.status); loadText(await r.text(),'s00.csv'); }
+  catch(e){ $('msg').textContent='Could not load sample: '+e.message; }
+};
+$('file').onchange=e=>{ const f=e.target.files[0]; if(!f) return; const rd=new FileReader(); rd.onload=()=>loadText(rd.result,f.name); rd.readAsText(f); };
+['fs','ch','lo','hi','notch','dc'].forEach(id=>$(id).addEventListener('change',onParams));
+$('win').addEventListener('change',onWindow);
+$('pos').addEventListener('input',render);
+$('play').onclick=togglePlay;
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('.tabs button').forEach(x=>x.classList.toggle('on',x===b));
+  $('tab-sig').classList.toggle('hide',b.dataset.tab!=='sig');
+  $('tab-bands').classList.toggle('hide',b.dataset.tab!=='bands');
+  render();
+});
+window.addEventListener('resize',()=>render());
+enable(false);
+</script>
+</body>
+</html>
